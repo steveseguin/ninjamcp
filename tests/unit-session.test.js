@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict');
 const { BridgeSession } = require('../scripts/lib/bridge-session');
 const { createFakeSDKFactory } = require('../scripts/lib/fake-network-sdk');
+const { HttpRelayTransport } = require('../scripts/lib/http-relay-transport');
+const { startRelayServer } = require('../scripts/vdo-mcp-relay');
 
 async function waitUntil(predicate, timeoutMs, stepMs) {
   const start = Date.now();
@@ -98,6 +100,49 @@ async function run() {
   await sessionB.stop();
   assert.equal(sessionA.getStatus().state, 'stopped');
   assert.equal(sessionB.getStatus().state, 'stopped');
+
+  // Repeated HttpRelayTransport.announce() must clear previous heartbeat timer and avoid duplicate read loops.
+  {
+    const token = 't'.repeat(32);
+    const key = 'b'.repeat(64);
+    const relay = await startRelayServer({ port: 0, token });
+    const transport = new HttpRelayTransport({
+      room: 'announce_guard_room',
+      relayUrl: `http://127.0.0.1:${relay.port}`,
+      relayToken: token,
+      relayKey: key
+    });
+    transport.on('error', () => {});
+    try {
+      await transport.connect();
+      await transport.announce({ streamID: 'peer_1' });
+      const firstHeartbeat = transport.heartbeat;
+      assert.ok(firstHeartbeat);
+      await transport.announce({ streamID: 'peer_1' });
+      const secondHeartbeat = transport.heartbeat;
+      assert.notEqual(firstHeartbeat, secondHeartbeat);
+      assert.equal(firstHeartbeat._destroyed, true, 'first heartbeat interval must be cleared on re-announce');
+      assert.equal(transport.reading, true);
+
+      // Verify relay.close() clears active long-poll waiters cleanly.
+      const room = 'a'.repeat(64);
+      const initRes = await fetch(`http://127.0.0.1:${relay.port}/v1/rooms/${room}/events`, {
+        headers: { authorization: `Bearer ${token}` }
+      });
+      const { cursor } = await initRes.json();
+      const pollPromise = fetch(
+        `http://127.0.0.1:${relay.port}/v1/rooms/${room}/events?after=${encodeURIComponent(cursor)}&wait_ms=25000`,
+        { headers: { authorization: `Bearer ${token}` } }
+      ).catch(() => 'closed');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      transport.disconnect();
+      await relay.close();
+      await pollPromise;
+    } finally {
+      transport.disconnect();
+      await relay.close().catch(() => {});
+    }
+  }
 
   console.log('unit-session.test.js passed');
 }

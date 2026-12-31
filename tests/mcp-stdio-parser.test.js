@@ -48,6 +48,58 @@ function run() {
   assert.equal(largeErrors.length, 1);
   assert.equal(largeErrors[0].code, 'message_too_large');
 
+  // Oversized framed body must be discarded cleanly (even when split across chunks)
+  // without executing embedded JSON lines or corrupting the next valid framed message.
+  for (const chunkSize of [0, 7]) {
+    const framedGuard = new McpStdioParser({ maxMessageBytes: 48 });
+    const guardMessages = [];
+    const guardErrors = [];
+    framedGuard.on('message', (event) => guardMessages.push(event.message));
+    framedGuard.on('error', (error) => guardErrors.push(error.code));
+
+    const oversizedBody = '{"jsonrpc":"2.0","id":999,"method":"ping"}\n' + 'x'.repeat(20);
+    const trailingValid = '{"jsonrpc":"2.0","id":2,"method":"ping"}';
+    const stream = Buffer.from(
+      `Content-Length: ${Buffer.byteLength(oversizedBody)}\r\n\r\n${oversizedBody}` +
+      `Content-Length: ${Buffer.byteLength(trailingValid)}\r\n\r\n${trailingValid}`
+    );
+    if (chunkSize === 0) {
+      framedGuard.push(stream);
+    } else {
+      for (let i = 0; i < stream.length; i += chunkSize) {
+        framedGuard.push(stream.slice(i, i + chunkSize));
+      }
+    }
+    assert.deepEqual(guardErrors, ['message_too_large']);
+    assert.deepEqual(guardMessages.map((m) => m.id), [2]);
+  }
+
+  // Unterminated oversized line must bound buffer growth and recover on the next line.
+  {
+    const lineGuard = new McpStdioParser({ maxMessageBytes: 48 });
+    const lineMessages = [];
+    const lineErrors = [];
+    lineGuard.on('message', (event) => lineMessages.push(event.message));
+    lineGuard.on('error', (error) => lineErrors.push(error.code));
+
+    lineGuard.push(Buffer.from('a'.repeat(60)));
+    assert.deepEqual(lineErrors, ['message_too_large']);
+    assert.equal(lineGuard.buffer.length, 0);
+    lineGuard.push(Buffer.from('b'.repeat(40) + '\n{"jsonrpc":"2.0","id":3,"method":"ping"}\n'));
+    assert.deepEqual(lineErrors, ['message_too_large']);
+    assert.deepEqual(lineMessages.map((m) => m.id), [3]);
+  }
+
+  // Unterminated oversized framed header must not grow unboundedly.
+  {
+    const headerGuard = new McpStdioParser({ maxMessageBytes: 64 });
+    const headerErrors = [];
+    headerGuard.on('error', (error) => headerErrors.push(error.code));
+    headerGuard.push(Buffer.from('Content-Length: ' + '9'.repeat(20000)));
+    assert.deepEqual(headerErrors, ['invalid_header']);
+    assert.equal(headerGuard.buffer.length, 0);
+  }
+
   console.log('mcp-stdio-parser.test.js passed');
 }
 

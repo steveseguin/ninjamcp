@@ -162,8 +162,53 @@ function checkReplyAssembly() {
   client.pending.clear(); client.close();
 }
 
+async function checkRpcLifecycleGuards() {
+  const EventEmitter = require('node:events');
+  const key = crypto.randomBytes(32).toString('hex');
+
+  // BrowserRpcClient.request() after close() must fail fast without leaking timers/pending entries.
+  {
+    const session = new EventEmitter();
+    session.send = () => true;
+    const closedClient = new BrowserRpcClient(session, { worker: 'w', client: 'c', key }, RPC_OPTIONS);
+    closedClient.boot = 'boot-1';
+    closedClient.close();
+    const start = Date.now();
+    const res = await closedClient.request('discover', {}, 5000);
+    assert.equal(res.error, 'outcome_unknown');
+    assert.ok(Date.now() - start < 200, 'request after close() must return immediately');
+    assert.equal(closedClient.pending.size, 0);
+  }
+
+  // BrowserRpcWorker must not leak queued count or leave records unfinished when execute() returns undefined or circular data.
+  {
+    const session = new EventEmitter();
+    const replies = [];
+    session.send = (packet) => { replies.push(packet); return true; };
+    let callNum = 0;
+    const worker = new BrowserRpcWorker(session, { worker: 'w', clients: { c: { role: 'controller', key } } }, async () => {
+      callNum += 1;
+      if (callNum === 1) return undefined;
+      const circular = {};
+      circular.self = circular;
+      return circular;
+    }, RPC_OPTIONS);
+
+    const req1 = { id: 'undef-1', boot: worker.boot, deadline: Date.now() + 5000, op: 'custom', args: {} };
+    const req2 = { id: 'circ-2', boot: worker.boot, deadline: Date.now() + 5000, op: 'custom', args: {} };
+    await worker.receive({ type: 'data_received', uuid: 'u1', data: seal(key, 'w', 'c', 'request', req1, RPC_OPTIONS.magic) });
+    await worker.receive({ type: 'data_received', uuid: 'u1', data: seal(key, 'w', 'c', 'request', req2, RPC_OPTIONS.magic) });
+    await until(() => worker.queued === 0 && worker.records.get('c:undef-1')?.finished && worker.records.get('c:circ-2')?.finished,
+      'worker finishes undefined and circular results without leaking queued count', 2000);
+    assert.equal(worker.queued, 0);
+    assert.ok(replies.length >= 2);
+    worker.close();
+  }
+}
+
 async function run() {
   checkReplyAssembly();
+  await checkRpcLifecycleGuards();
   const ssapp = fakeSsapp();
   await new Promise((resolve) => ssapp.server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${ssapp.server.address().port}`;

@@ -802,7 +802,17 @@ class VdoMcpServer {
       }
     });
 
-    await session.start();
+    try {
+      await session.start();
+    } catch (error) {
+      this.sessions.delete(sessionId);
+      try {
+        await session.stop();
+      } catch (_) {
+        // Ignore cleanup errors after failed session start.
+      }
+      throw error;
+    }
     return {
       ok: true,
       session_id: sessionId,
@@ -893,8 +903,11 @@ class VdoMcpServer {
     assertAllowedKeys(args, ['session_id'], 'vdo_disconnect');
     if (!args.session_id) throw new Error('session_id is required');
     const session = this.getSessionOrThrow(args.session_id);
-    await session.stop();
-    this.sessions.delete(args.session_id);
+    try {
+      await session.stop();
+    } finally {
+      this.sessions.delete(args.session_id);
+    }
     return {
       ok: true,
       session_id: args.session_id,
@@ -1274,7 +1287,6 @@ class VdoMcpServer {
     if (method === 'tools/call') {
       const params = ensureObject(message.params, 'tools/call params');
       const toolName = params.name;
-      const args = params.arguments || {};
       if (!toolName) {
         this.sendResult(
           id,
@@ -1293,6 +1305,7 @@ class VdoMcpServer {
       }
 
       try {
+        const args = ensureObject(params.arguments, 'arguments');
         const payload = await this.callTool(toolName, args);
         this.sendResult(id, makeToolResult(payload, false));
       } catch (error) {

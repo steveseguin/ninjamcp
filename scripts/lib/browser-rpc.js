@@ -95,19 +95,31 @@ class BrowserRpcWorker {
     this.queued++;
     const run = async () => {
       let result;
+      let serialized;
       try {
-        if (this.closed || Date.now() > request.deadline) throw new Error('request_expired');
-        if (request.op === 'hello') result = { boot: this.boot, role: identity.role, worker: this.worker };
-        else if (request.op === 'result') {
-          const found = this.records.get(`${packet.client}:${request.args && request.args.request_id}`);
-          result = found && found.result ? { status: 'completed', result: found.result } : { status: 'unknown' };
-        } else result = await this.execute(packet.client, identity.role, request.op, request.args || {}, { ...request, peer: event.uuid });
-      } catch (error) { result = this.options.errorCodes ? { error: error.code || error.message, message: error.message } : { error: error.message }; }
-      if (Buffer.byteLength(JSON.stringify(result)) > this.maxResult) result = { error: 'result_too_large', execution: 'completed' };
-      record.result = result;
-      record.bytes = Buffer.byteLength(JSON.stringify(result));
-      this.cacheBytes += record.bytes;
-      this.queued--;
+        try {
+          if (this.closed || Date.now() > request.deadline) throw new Error('request_expired');
+          if (request.op === 'hello') result = { boot: this.boot, role: identity.role, worker: this.worker };
+          else if (request.op === 'result') {
+            const found = this.records.get(`${packet.client}:${request.args && request.args.request_id}`);
+            result = found && found.result ? { status: 'completed', result: found.result } : { status: 'unknown' };
+          } else result = await this.execute(packet.client, identity.role, request.op, request.args || {}, { ...request, peer: event.uuid });
+          if (result === undefined) result = {};
+          serialized = JSON.stringify(result);
+        } catch (error) {
+          result = this.options.errorCodes ? { error: error.code || error.message, message: error.message } : { error: error.message };
+          serialized = JSON.stringify(result);
+        }
+        if (Buffer.byteLength(serialized) > this.maxResult) {
+          result = { error: 'result_too_large', execution: 'completed' };
+          serialized = JSON.stringify(result);
+        }
+        record.result = result;
+        record.bytes = Buffer.byteLength(serialized);
+        this.cacheBytes += record.bytes;
+      } finally {
+        this.queued--;
+      }
       record.sending = true;
       try { await this.reply(packet.client, event.uuid, request.id, result); } finally {
         record.sending = false;
@@ -167,6 +179,7 @@ class BrowserRpcClient {
     this.session = session;
     this.config = config;
     this.boot = null;
+    this.closed = false;
     this.pending = new Map();
     this.listener = (event) => this.receive(event);
     session.on('event', this.listener);
@@ -208,9 +221,11 @@ class BrowserRpcClient {
   }
 
   async request(op, args = {}, timeoutMs = 30000) {
+    if (this.closed) return { error: 'outcome_unknown', request_id: crypto.randomUUID(), route: null };
     if (this.pending.size >= 16) throw new Error('Too many pending browser requests');
     if (op !== 'hello' && !this.boot) await this.connect();
     const id = crypto.randomUUID();
+    if (this.closed) return { error: 'outcome_unknown', request_id: id, route: null };
     const request = { id, boot: this.boot, deadline: Date.now() + timeoutMs, op, args };
     const packet = seal(this.config.key, this.config.worker, this.config.client, 'request', request, this.magic);
     if (packet.box.length > 65000) throw new Error('Browser request too large');
@@ -248,6 +263,7 @@ class BrowserRpcClient {
   }
 
   close() {
+    this.closed = true;
     this.session.off('event', this.listener);
     for (const [id, p] of this.pending) p.resolve({ error: 'outcome_unknown', request_id: id });
   }

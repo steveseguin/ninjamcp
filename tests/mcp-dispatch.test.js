@@ -141,6 +141,77 @@ async function run() {
   assert.equal(restrictedSent[0].result.structuredContent.error.type, 'validation_error');
   assert.match(restrictedSent[0].result.structuredContent.error.message, /disabled by tool profile 'core'/);
 
+  // Non-object falsy arguments (false, 0, "") must be rejected rather than coerced to {}.
+  for (const [idx, badArgs] of [false, 0, '', []].entries()) {
+    restrictedSent.length = 0;
+    await restrictedServer.dispatchMessage({
+      jsonrpc: '2.0',
+      id: 200 + idx,
+      method: 'tools/call',
+      params: {
+        name: 'vdo_list_sessions',
+        arguments: badArgs
+      }
+    });
+    assert.equal(restrictedSent.length, 1);
+    assert.equal(restrictedSent[0].result.isError, true);
+    assert.equal(restrictedSent[0].result.structuredContent.error.type, 'validation_error');
+  }
+
+  // Failed session.start() must not leave a leaked session in server.sessions, and must invoke stop().
+  {
+    const { BridgeSession } = require('../scripts/lib/bridge-session');
+    const origStart = BridgeSession.prototype.start;
+    const origStop = BridgeSession.prototype.stop;
+    let stopCalls = 0;
+    BridgeSession.prototype.start = async function startFail() {
+      throw new Error('simulated start failure');
+    };
+    BridgeSession.prototype.stop = async function stopTrack() {
+      stopCalls += 1;
+      return origStop.call(this);
+    };
+    try {
+      restrictedSent.length = 0;
+      await restrictedServer.dispatchMessage({
+        jsonrpc: '2.0',
+        id: 210,
+        method: 'tools/call',
+        params: {
+          name: 'vdo_connect',
+          arguments: { room: 'start_fail_room', stream_id: 'fail_peer' }
+        }
+      });
+      assert.equal(restrictedSent[0].result.isError, true);
+      assert.equal(restrictedServer.sessions.size, 0, 'failed vdo_connect must not leak session');
+      assert.equal(stopCalls, 1, 'failed vdo_connect must call session.stop()');
+    } finally {
+      BridgeSession.prototype.start = origStart;
+      BridgeSession.prototype.stop = origStop;
+    }
+  }
+
+  // toolDisconnect must evict session even if session.stop() throws.
+  {
+    restrictedServer.sessions.set('broken_sess', {
+      async stop() {
+        throw new Error('simulated stop failure');
+      }
+    });
+    restrictedSent.length = 0;
+    await restrictedServer.dispatchMessage({
+      jsonrpc: '2.0',
+      id: 211,
+      method: 'tools/call',
+      params: {
+        name: 'vdo_disconnect',
+        arguments: { session_id: 'broken_sess' }
+      }
+    });
+    assert.equal(restrictedSent[0].result.isError, true);
+    assert.equal(restrictedServer.sessions.has('broken_sess'), false, 'failed vdo_disconnect must still evict session');
+  }
+
   await restrictedServer.shutdownAll();
   console.log('mcp-dispatch.test.js passed');
 }

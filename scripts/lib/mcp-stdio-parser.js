@@ -4,6 +4,7 @@
 'use strict';
 
 const EventEmitter = require('node:events');
+const MAX_HEADER_BYTES = 16 * 1024;
 
 class McpStdioParser extends EventEmitter {
   constructor(options = {}) {
@@ -13,6 +14,8 @@ class McpStdioParser extends EventEmitter {
       : 1024 * 1024;
     this.buffer = Buffer.alloc(0);
     this.mode = null;
+    this.discardRemaining = 0;
+    this.discardUntilNewline = false;
   }
 
   push(chunk) {
@@ -21,6 +24,26 @@ class McpStdioParser extends EventEmitter {
     this.buffer = Buffer.concat([this.buffer, incoming]);
 
     while (this.buffer.length > 0) {
+      if (this.discardRemaining > 0) {
+        const drop = Math.min(this.buffer.length, this.discardRemaining);
+        this.buffer = this.buffer.slice(drop);
+        this.discardRemaining -= drop;
+        if (this.buffer.length === 0) return;
+        continue;
+      }
+
+      if (this.discardUntilNewline) {
+        const newlineIndex = this.buffer.indexOf(0x0a);
+        if (newlineIndex < 0) {
+          this.buffer = Buffer.alloc(0);
+          return;
+        }
+        this.buffer = this.buffer.slice(newlineIndex + 1);
+        this.discardUntilNewline = false;
+        if (this.buffer.length === 0) return;
+        continue;
+      }
+
       this.trimLeadingEmptyLines();
       if (this.buffer.length === 0) return;
 
@@ -62,7 +85,13 @@ class McpStdioParser extends EventEmitter {
       markerLength = 2;
     }
 
-    if (markerIndex < 0) return false;
+    if (markerIndex < 0) {
+      if (this.buffer.length > MAX_HEADER_BYTES) {
+        this.emit('error', { code: 'invalid_header', message: `header exceeds max size ${MAX_HEADER_BYTES}` });
+        this.buffer = Buffer.alloc(0);
+      }
+      return false;
+    }
 
     const header = this.buffer.slice(0, markerIndex).toString('utf8');
     const match = header.match(/content-length\s*:\s*(\d+)/i);
@@ -82,6 +111,7 @@ class McpStdioParser extends EventEmitter {
     if (byteLength > this.maxMessageBytes) {
       this.emit('error', { code: 'message_too_large', message: `message exceeds max size ${this.maxMessageBytes}` });
       this.buffer = this.buffer.slice(markerIndex + markerLength);
+      this.discardRemaining = byteLength;
       return true;
     }
 
@@ -97,7 +127,14 @@ class McpStdioParser extends EventEmitter {
 
   processLineMessage() {
     const newlineIndex = this.buffer.indexOf(0x0a);
-    if (newlineIndex < 0) return false;
+    if (newlineIndex < 0) {
+      if (this.buffer.length > this.maxMessageBytes) {
+        this.emit('error', { code: 'message_too_large', message: `line exceeds max size ${this.maxMessageBytes}` });
+        this.buffer = Buffer.alloc(0);
+        this.discardUntilNewline = true;
+      }
+      return false;
+    }
 
     const line = this.buffer.slice(0, newlineIndex).toString('utf8').trim();
     this.buffer = this.buffer.slice(newlineIndex + 1);
